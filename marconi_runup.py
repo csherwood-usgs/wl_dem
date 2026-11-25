@@ -1,6 +1,6 @@
 """
 marconi_runup.py
-csherwood@usgs.gov, 2026-11-13 (revised 2026-11-16), generated with Claude Opus 5.5
+csherwood@usgs.gov, 2026-11-13 (revised 2026-11-17), generated with Claude Opus 5.5
 
 Rough waterline excursion (swash) statistics from CoastCam timestacks, mapped onto profiles of the daily
 contour-map DEMs along the timestack pixel instruments.
@@ -21,6 +21,12 @@ Steps, for each timestack (*.ras.tiff, rows = time at 2 Hz, columns = pixel-inst
    A single Otsu threshold does not work here: with sand, foam and water it often splits water from foam + sand.
 4. Map the waterline time series onto the profile, z(t), and report min, 2nd percentile, median, 98th percentile,
    max, and 4 std(z) (a rough significant swash), plus excursions above the measured water level.
+
+Vertical datum: the DEMs and the nanopod water level are relative to mean water level (MWL). Both are converted to
+NAVD88 with cfg['z_offset'] (0 m MWL = 0.105 m NAVD88 at Marconi, from NOAA VDatum): the DEM before the pixel rays are
+intersected with it (the camera calibrations are in NAVD88, so this also puts the profile points in the right places),
+and the water level when it is interpolated from image_scan.csv. Setup and R2 are increments and are not offset.
+All outputs and figures are in m NAVD88.
 
 Timestacks are skipped (with the reason in the status column) when there is no calibration, no .pix file, or the
 timestack width differs from the number of .pix pixels. No calibration is expected for 2025-01-04 to 2025-01-07: at
@@ -59,15 +65,23 @@ RUNUP = {'jump': 100,          # pixel distance between .pix rows that starts a 
          'max_error': 0.05,    # ray-marching tolerance (m) in utils_CIRN.get_elevations
          'wl_cols': ['water_level', 'setup', 'R2'],   # columns of image_scan.csv interpolated to timestack times
          'survey_days': ['2025-01-23', '2025-03-06'],
+         'z_offset': 0.105,    # (m) added to the DEMs and the nanopod water level (MWL) to get NAVD88: 0 m MWL = 0.105 m NAVD88 (NOAA VDatum)
+         'datum': 'NAVD88',    # vertical datum of the outputs (after z_offset)
          'hz': 2.}
 
 STAT_COLS = ['z_min', 'z_p02', 'z_med', 'z_p98', 'z_max']
 
 
+def ns(t):
+    """Times as int64 nanoseconds, whatever the datetime resolution (pandas 3 reads CSV dates as microseconds)."""
+    return np.asarray(t, dtype='datetime64[ns]').astype('int64')
+
+
 def out_cols(cfg=RUNUP):
     """Fixed column order of runup_excursion.csv (rows of skipped timestacks leave most of them blank)."""
     return (['time', 'station', 'camera', 'path', 'eo_file', 'pix_file'] + cfg['wl_cols'] +
-            ['transect', 'flipped', 'c_sand', 'c_sea', 'status', 'n', 'frac_z', 'clip_sea', 'clip_land'] +
+            ['transect', 'flipped', 'c_sand', 'c_sea', 'status', 'n', 'frac_z', 'clip_sea', 'clip_land',
+             'frac_sea', 'frac_land', 'z_dem_bot', 'z_dem_top'] +
             STAT_COLS + ['z_mean', 'S_sig', 's_min', 'x_min', 'y_min', 's_med', 'x_med', 'y_med',
                          's_max', 'x_max', 'y_max', 'beta_swash'])
 
@@ -147,10 +161,10 @@ def pix_profile(U, V, io, eo, dem, cfg=RUNUP):
     return pd.DataFrame({'i': np.arange(U.size), 'u': U, 'v': V, 'x': x, 'y': y, 'z': z, 's': p @ d})
 
 
-def read_dem(dem_dir, day):
-    """Daily DEM as a rioxarray DataArray, or None if there is no file."""
+def read_dem(dem_dir, day, cfg=RUNUP):
+    """Daily DEM (in MWL) converted to NAVD88 (+ cfg['z_offset']), as a rioxarray DataArray; None if there is no file."""
     p = Path(dem_dir, f'dem_{day:%Y-%m-%d}.tif')
-    return rioxarray.open_rasterio(p, masked=True) if p.exists() else None
+    return rioxarray.open_rasterio(p, masked=True) + cfg['z_offset'] if p.exists() else None
 
 
 # ------------------------------------------------------------------ waterline in the timestack
@@ -172,20 +186,104 @@ def waterline_index(I, cfg=RUNUP):
 
 
 def excursion(ri, prof, nx, hz=RUNUP['hz']):
-    """Waterline x, y, z time series on the profile and summary statistics."""
+    """Waterline x, y, z time series on the profile (prof oriented seaward first, index i = timestack column) and
+    summary statistics.
+
+    Waterline samples beyond the landward edge of the DEM profile (or at the landward end of the transect) have no
+    elevation but are known to be higher than the DEM edge; samples beyond the seaward edge are lower. The percentiles
+    are of all samples, with those counted as +inf and -inf (interior DEM gaps are dropped), so a percentile that falls
+    among them is NaN (censored: above z_dem_top or below z_dem_bot), not biased toward the DEM range. frac_land and
+    frac_sea are the fractions of samples beyond the edges. z_mean and S_sig use the samples on the DEM only.
+    Positions (s, x, y) of a censored min or max are those of the DEM edge."""
     x, y, z, s = (np.interp(ri, prof.i, prof[k]) for k in ['x', 'y', 'z', 's'])
+    fin = np.flatnonzero(np.isfinite(prof.z.values))
+    st = {'n': ri.size, 'frac_z': np.isfinite(z).mean(), 'clip_sea': np.mean(ri <= 0), 'clip_land': np.mean(ri >= nx - 1)}
+    if fin.size < 2:
+        return pd.DataFrame({'t': np.arange(ri.size) / hz, 'ri': ri, 'x': x, 'y': y, 'z': z}), st
+    lo, hi = fin.min(), fin.max()
+    land, sea = (ri > hi) | (ri >= nx - 1), (ri < lo) | (ri <= 0)
+    f = np.where(land, np.inf, np.where(sea, -np.inf, z))
+    f = f[~np.isnan(f)]
+    pz = prof.set_index('i')
+    st |= {'frac_land': land.mean(), 'frac_sea': sea.mean(), 'z_dem_bot': pz.z[lo], 'z_dem_top': pz.z[hi]}
     ok = np.isfinite(z)
-    st = {'n': ri.size, 'frac_z': ok.mean(), 'clip_sea': np.mean(ri <= 0), 'clip_land': np.mean(ri >= nx - 1)}
-    if ok.sum() > 10:
-        q = np.percentile(z[ok], [0, 2, 50, 98, 100])
+    if f.size > 10 and ok.sum() > 10:
+        q = np.percentile(f, [0, 2, 50, 98, 100], method='nearest')
+        q[~np.isfinite(q)] = np.nan
         st |= dict(zip(STAT_COLS, q)) | {'z_mean': z[ok].mean(), 'S_sig': 4 * z[ok].std()}
-        for k, v in zip(['min', 'med', 'max'], q[[0, 2, 4]]):
-            j = np.nanargmin(np.abs(z - v))
-            st |= {f's_{k}': s[j], f'x_{k}': x[j], f'y_{k}': y[j]}
-        sw = (prof.z >= q[1]) & (prof.z <= q[3])
+        for k, v, edge in zip(['min', 'med', 'max'], q[[0, 2, 4]], [lo, None, hi]):
+            if np.isfinite(v):
+                j = np.nanargmin(np.abs(z - v))
+                st |= {f's_{k}': s[j], f'x_{k}': x[j], f'y_{k}': y[j]}
+            elif edge is not None:
+                st |= {f's_{k}': pz.s[edge], f'x_{k}': pz.x[edge], f'y_{k}': pz.y[edge]}
+        z0 = q[1] if np.isfinite(q[1]) else st['z_dem_bot']
+        z1 = q[3] if np.isfinite(q[3]) else st['z_dem_top']
+        sw = (prof.z >= z0) & (prof.z <= z1)
         if sw.sum() > 3:
             st['beta_swash'] = -np.polyfit(prof.s[sw], prof.z[sw], 1)[0]
     return pd.DataFrame({'t': np.arange(ri.size) / hz, 'ri': ri, 'x': x, 'y': y, 'z': z}), st
+
+
+def interp_scan(times, cameras, scan, cols, cfg=RUNUP):
+    """Columns of image_scan.csv (e.g. water_level from the nanopod record, Stockdon setup and R2) interpolated in time
+    to times, separately for each camera. water_level (MWL) is converted to NAVD88 (+ cfg['z_offset'])."""
+    out = pd.DataFrame(index=range(len(times)), columns=cols, dtype=float)
+    times, cameras = np.asarray(times), np.asarray(cameras)
+    for c, g in scan.sort_values('time').groupby('camera'):
+        m = cameras == c
+        for k in [k for k in cols if k in g]:
+            out.loc[m, k] = np.interp(ns(times[m]), ns(g.time), g[k])
+    if 'water_level' in out:
+        out['water_level'] += cfg['z_offset']
+    return out
+
+
+def update_profiles(out_dir, calib_dir, calib_table, dem_dir, cfg=RUNUP):
+    """Recompute the profiles in out_dir/runup_profiles.csv from the DEMs (converted to NAVD88 with cfg['z_offset']),
+    keeping their pixels (u, v) and calibrations, without reprocessing the timestacks. Rewrites the file; run
+    update_stats after it. Repeating it gives the same result (the DEM files are always read in MWL)."""
+    pcsv = Path(out_dir, 'runup_profiles.csv')
+    prof = pd.read_csv(pcsv)
+    out, cal, dems = [], {}, {}
+    for key, p in prof.groupby('key'):                 # keys start with the day, so days come in order
+        day, eo_f, _, tn = key.split('|')
+        cam = p.camera.iloc[0]
+        if eo_f not in cal:
+            io_f = calib_table.loc[calib_table[f'{cam}_EO'] == eo_f, f'{cam}_IO'].iloc[0]
+            cal[eo_f] = (ms.read_yaml(Path(calib_dir, io_f)), ms.read_yaml(Path(calib_dir, eo_f)))
+        if day not in dems:
+            dems = {day: read_dem(dem_dir, pd.Timestamp(day), cfg)}
+        p = p.sort_values('i')
+        out.append(pix_profile(p.u.values, p.v.values, *cal[eo_f], dems[day], cfg)
+                   .assign(key=key, day=day, camera=cam, transect=int(tn)))
+    pd.concat(out).to_csv(pcsv, index=False)
+    return len(out)
+
+
+def update_stats(out_dir, scan, cfg=RUNUP):
+    """Recompute the water levels (NAVD88) and statistics in out_dir/runup_excursion.csv from the saved waterline
+    series and profiles, without reprocessing the timestacks (for results made before the 2026-11-17 fixes: water level,
+    setup, and R2 interpolation; censoring of waterline samples beyond the DEM edges; NAVD88). Rewrites the file.
+    Run update_profiles first if the profiles predate the NAVD88 conversion."""
+    csv = Path(out_dir, 'runup_excursion.csv')
+    res = pd.read_csv(csv)
+    res['time'] = pd.to_datetime(res.time, format='mixed')
+    res[cfg['wl_cols']] = interp_scan(res.time, res.camera, scan, cfg['wl_cols'], cfg).values
+    pg = pd.read_csv(Path(out_dir, 'runup_profiles.csv')).groupby('key')
+    ser_dir = Path(out_dir, 'timestacks', 'series')
+    for j in res.index[res.status == 'ok']:
+        r = res.loc[j]
+        tn = int(r.transect)
+        p = pg.get_group(f'{r.time:%Y-%m-%d}|{r.eo_file}|{Path(r.pix_file).stem}|{tn}').sort_values('i')
+        if r.flipped:
+            p = p.iloc[::-1].assign(i=np.arange(len(p)))
+        ri = pd.read_csv(ser_dir / f'{Path(r.path).name}_transect{tn}.csv').ri.values
+        _, st = excursion(ri, p.reset_index(drop=True), len(p), cfg['hz'])
+        for k in out_cols(cfg)[out_cols(cfg).index('n'):]:
+            res.loc[j, k] = st.get(k, np.nan)
+    res.reindex(columns=out_cols(cfg)).to_csv(csv, index=False, date_format='%Y-%m-%d %H:%M:%S')
+    return res
 
 
 # ------------------------------------------------------------------ pixel instruments
@@ -237,7 +335,6 @@ def process_all(ts, calib_dir, calib_table, cam_set, dem_dir, scan, out_dir, cfg
     csv, pcsv = Path(out_dir, 'runup_excursion.csv'), Path(out_dir, 'runup_profiles.csv')
     done = set(pd.read_csv(csv).path) if csv.exists() else set()
     pdone = set(pd.read_csv(pcsv, usecols=['key']).key) if pcsv.exists() else set()
-    sc = {c: g.sort_values('time') for c, g in scan.groupby('camera')}
     pix, profs, cal, dems, k = {}, {}, {}, {}, 0
     cols = out_cols(cfg)
     for r in ts[~ts.path.isin(done)].itertuples():
@@ -245,10 +342,7 @@ def process_all(ts, calib_dir, calib_table, cam_set, dem_dir, scan, out_dir, cfg
         pix_path, rev = pix_for(r, cam_set)
         rec = {'time': r.time, 'station': r.station, 'camera': r.camera, 'path': r.path, 'eo_file': eo_f,
                'pix_file': pix_path.name if pix_path else None}
-        g = sc.get(r.camera)
-        if g is not None:
-            tt = g.time.values.astype('int64')
-            rec |= {c: np.interp(np.int64(r.time.value), tt, g[c]) for c in cfg['wl_cols'] if c in g}
+        rec |= interp_scan([r.time], [r.camera], scan, cfg['wl_cols'], cfg).iloc[0].to_dict()
         why = 'no calibration' if eo_f is None else 'no pix file' if pix_path is None else None
         if why is None:
             if pix_path not in pix:
@@ -265,7 +359,7 @@ def process_all(ts, calib_dir, calib_table, cam_set, dem_dir, scan, out_dir, cfg
         io, eo = cal[eo_f]
         day = r.time.floor('D')
         if day not in dems:
-            dems = {day: read_dem(dem_dir, day)}           # keep one day in memory
+            dems = {day: read_dem(dem_dir, day, cfg)}      # keep one day in memory
         pngs = split_stack(r.path, pix_path, png_dir, rev, cfg)
         rows = []
         for tn, (U, V) in pix[pix_path].items():
@@ -400,7 +494,7 @@ def plot_stack(path, I, ser, prof, st):
         if k in st:
             ax[1].axhline(st[k], c=c, lw=1, label=k[2:])
     ax[1].set_xlabel('Time (s)')
-    ax[1].set_ylabel('Waterline elevation (m, NAVD88)')
+    ax[1].set_ylabel(f"Waterline elevation (m, {RUNUP['datum']})")
     ax[1].legend(fontsize=7, loc='lower right')
     ax[2].plot(prof.s, prof.z, c='k')
     if 'z_med' in st:
@@ -410,7 +504,7 @@ def plot_stack(path, I, ser, prof, st):
             ax[2].plot(st[f's_{k}'], st[f'z_{k}'], 'o', c=c, label=k)
         ax[2].legend(fontsize=7)
     ax[2].set_xlabel('Distance along transect (m)')
-    ax[2].set_ylabel('Elevation (m, NAVD88)')
+    ax[2].set_ylabel(f"Elevation (m, {RUNUP['datum']})")
     ax[2].invert_xaxis()
     for a, l in zip(ax, 'abc'):
         a.text(0.02, 0.98, l, transform=a.transAxes, va='top', fontsize=12,
@@ -437,7 +531,7 @@ def plot_series(path, res, cfg=RUNUP):
         a.vlines(g.time, g.z_min, g.z_max, color='0.6', lw=1, label='min to max')
         for k, m, col in [('z_med', 'o', 'g'), ('z_p98', '^', 'orange')]:
             a.plot(g.time, g[k], m, c=col, ms=3, label=k[2:])
-        a.set_ylabel('Elevation (m, NAVD88)')
+        a.set_ylabel(f"Elevation (m, {cfg['datum']})")
         a.text(0.01, 0.97, l, transform=a.transAxes, va='top', fontsize=12)
         a.set_title(f'{c}, transect {tn}', fontsize=9)
     ax[0, 0].legend(fontsize=7, ncol=5, loc='upper right')
@@ -466,7 +560,7 @@ def plot_day(path, res, profiles, day):
         sc = a.scatter(g.s_max, g.z_max, c=hr, cmap='viridis', vmin=0, vmax=24, s=20, marker='^')
         a.invert_xaxis()
         a.set_xlabel('Distance along transect (m)')
-        a.set_ylabel('Elevation (m, NAVD88)')
+        a.set_ylabel(f"Elevation (m, {RUNUP['datum']})")
         a.set_title(f'{c}, transect {tn}', fontsize=9)
         a.text(0.02, 0.97, l, transform=a.transAxes, va='top', fontsize=12)
     fig.colorbar(sc, ax=ax[0, -1], label='Hour (UTC)')
