@@ -1,10 +1,14 @@
-"""Incident wave period from CoastCam timestacks: spectra and coherence of bands of pixels seaward of the rundown.
+"""Incident wave period from CoastCam timestacks: spectra and coherence of bands of pixels in the surf zone.
 
 csherwood@usgs.gov, 2026-11-25, generated with Claude Opus 5.5
 
 Uses only the raw pixel-instrument timestacks (*.ras.tiff, rows = time at 2 Hz, columns = .pix pixels) and the
 dated .pix files (e.g. CACO03_c1_timestack_20240827.pix); no SegFormer results, DEMs, or calibrations, so it can
 run on the CoastCam computer. Needs numpy, scipy, pandas, and opencv.
+
+The seaward end of each transect is the end higher in the image (smaller V). The active zone is found from the
+cross-shore profile of the time-averaged incident-band intensity variance: its landward edge is the runup extent,
+its peak the shorebreak / inner surf zone, and its seaward edge the outer breaker zone.
 """
 from pathlib import Path
 import numpy as np
@@ -12,15 +16,7 @@ import pandas as pd
 import cv2
 from scipy import signal, stats
 from scipy.integrate import trapezoid
-from scipy.ndimage import median_filter
-
-WL = {'blur': 5,          # median filter (px) on the color index
-      'land_frac': 0.1,   # landward fraction of the transect used as the dry-sand reference
-      't_sand': 61,       # median filter (samples) on the dry-sand reference
-      'wet_frac': 0.5,    # wet where c < wet_frac * c_sand
-      'c_min': 0.02,      # skip a transect if the dry-sand c is below this (sand and water not separable)
-      'n_dry': 5,         # dry pixels in a row that mark the landward edge of the swash
-      't_med': 5}         # median filter (samples) on the waterline series
+from scipy.ndimage import uniform_filter1d
 
 
 # ------------------------------------------------------------------ files
@@ -47,10 +43,14 @@ def pix_file(pix_dir, station, cam, t):
     return fs[-1][1] if fs else None
 
 
-def pix_edges(pix_path, jump=100):
-    """Column edges of the transects in a timestack: a new transect starts where consecutive .pix pixels
-    jump by more than `jump` px (ShoreScan's rule)."""
-    p = np.loadtxt(pix_path)[:, :2]
+def read_pix(pix_path):
+    """U, V pixel coordinates (n, 2) of a .pix file."""
+    return np.loadtxt(pix_path)[:, :2]
+
+
+def pix_edges(p, jump=100):
+    """Column edges of the transects: a new transect starts where consecutive .pix pixels jump by more than
+    `jump` px (ShoreScan's rule)."""
     return np.r_[0, np.where(np.hypot(*np.diff(p, axis=0).T) > jump)[0] + 1, len(p)]
 
 
@@ -64,35 +64,30 @@ def gray(I):
     return I.astype(float) @ np.array([0.299, 0.587, 0.114])
 
 
-# ------------------------------------------------------------------ waterline
-def color_index(I, blur=5):
-    """c = (R - B) / (R + G + B): sand > 0, foam ~ 0, water < 0."""
-    f = I.astype(np.float32)
-    return cv2.medianBlur((f[..., 0] - f[..., 2]) / (f.sum(-1) + 1), blur)
+# ------------------------------------------------------------------ cross-shore zones
+def bandpass_std(G, fs, f0, f1, order=4):
+    """Standard deviation in time of each column of G after a zero-phase Butterworth band-pass f0-f1 (Hz)."""
+    sos = signal.butter(order, [f0, f1], btype='band', fs=fs, output='sos')
+    return signal.sosfiltfilt(sos, G - G.mean(0), axis=0).std(0)
 
 
-def orient(I, cfg=WL):
-    """Flip the transect so column 0 is seaward (the end with the lower color index). Returns I, flipped."""
-    c = color_index(I, cfg['blur'])
-    n = max(5, int(cfg['land_frac'] * c.shape[1]))
-    flip = np.median(c[:, :n]) > np.median(c[:, -n:])
-    return (I[:, ::-1] if flip else I), flip
+def activity(G, fs=2., band=(0.04, 0.33), ig=(0.004, 0.04), smooth=9):
+    """Cross-shore profiles of the time-mean intensity m, and the incident- and infragravity-band intensity
+    standard deviations s_inc and s_ig, each smoothed over `smooth` px."""
+    m = uniform_filter1d(G.mean(0), smooth, mode='nearest')
+    s_inc = uniform_filter1d(bandpass_std(G, fs, *band), smooth, mode='nearest')
+    s_ig = uniform_filter1d(bandpass_std(G, fs, *ig), smooth, mode='nearest')
+    return m, s_inc, s_ig
 
 
-def waterline(I, cfg=WL):
-    """Waterline column per time row of a seaward-first RGB timestack, and the dry-sand color index.
-    The dry-sand c comes from the landward end (75th percentile per row, median filtered in time); a pixel is wet
-    where c < wet_frac * c_sand; the waterline is the last wet pixel before the first run of n_dry dry pixels."""
-    c = color_index(I, cfg['blur'])
-    n = max(5, int(cfg['land_frac'] * c.shape[1]))
-    cs = median_filter(np.percentile(c[:, -n:], 75, axis=1), cfg['t_sand'], mode='nearest')
-    wet = c < cfg['wet_frac'] * cs[:, None]
-    nd = cfg['n_dry']
-    run = cv2.filter2D((~wet).astype(np.float32), -1, np.ones((1, nd), np.float32),
-                       anchor=(0, 0), borderType=cv2.BORDER_CONSTANT) > nd - 0.5
-    run[:, -nd + 1:] = False
-    ri = np.where(run.any(1), run.argmax(1) - 1., c.shape[1] - 1.)
-    return median_filter(np.clip(ri, 0, None), cfg['t_med'], mode='nearest'), float(np.median(cs))
+def zones(s, frac=0.25):
+    """For a seaward-first profile s: index of the peak, and the seaward and landward edges of the contiguous
+    region around the peak where s > frac * max(s) (outer breaker zone and runup extent)."""
+    ip = int(np.argmax(s))
+    lo = np.where(s <= frac * s[ip])[0]
+    i_sea = lo[lo < ip].max() + 1 if np.any(lo < ip) else 0
+    i_land = lo[lo > ip].min() - 1 if np.any(lo > ip) else len(s) - 1
+    return ip, int(i_sea), int(i_land)
 
 
 # ------------------------------------------------------------------ spectra
@@ -125,13 +120,13 @@ def peak_freq(f, S, band=(0.04, 0.33), nb=3):
     return f[i], np.sum(f[w] * S[w]**4) / np.sum(S[w]**4)
 
 
-def band_signals(G, rd, bw, gap, max_dist):
-    """Band-mean gray signals X (nt, nb) for bands bw px wide stepping seaward from gap px seaward of the rundown
-    column rd (column 0 is seaward), and the distance (px) of each band center from rd."""
-    nb = max(0, int(min(max_dist, rd - gap) // bw))
-    i1 = rd - gap - bw * np.arange(nb)
+def band_signals(G, i0, i_end, bw):
+    """Band-mean gray signals X (nt, nb) for bands bw px wide stepping seaward (toward column 0) from column i0
+    to no farther than i_end, and the distance (px) of each band center seaward of i0."""
+    nb = max(0, (i0 - i_end) // bw)
+    i1 = i0 - bw * np.arange(nb)
     X = np.stack([G[:, i - bw:i].mean(1) for i in i1], 1) if nb else np.empty((len(G), 0))
-    return X, gap + bw * (np.arange(nb) + 0.5)
+    return X, bw * (np.arange(nb) + 0.5)
 
 
 def band_spectra(X, fs=2., nperseg=256):
@@ -156,33 +151,40 @@ def band_spectra(X, fs=2., nperseg=256):
 
 # ------------------------------------------------------------------ driver
 def stack_transects(path, pix_path, transects, jump=100, reverse=False):
-    """{transect number: RGB timestack of that transect}, or a status string if the timestack is unusable."""
+    """{transect number: (RGB timestack of that transect with the seaward end first, flipped)}, or a status
+    string if the timestack is unusable. The seaward end is the one higher in the image (smaller V)."""
     I = read_stack(path)
-    e = pix_edges(pix_path, jump)
+    p = read_pix(pix_path)
+    e = pix_edges(p, jump)
     if I.shape[1] != e[-1]:
         return f'width {I.shape[1]} != {e[-1]} pix'
     if reverse:
         I = I[:, ::-1]
-    tr = {tn: I[:, e[tn]:e[tn + 1]] for tn in transects if tn < len(e) - 1}
+    tr = {}
+    for tn in [t for t in transects if t < len(e) - 1]:
+        It, v = I[:, e[tn]:e[tn + 1]], p[e[tn]:e[tn + 1], 1]
+        flip = v[0] > v[-1]
+        tr[tn] = (It[:, ::-1] if flip else It, flip)
     return tr if tr else f'none of transects {transects} in {len(e) - 1}'
 
 
-def transect_bands(It, bws, gap=5, max_dist=300, rd_pct=2, fs=2., nperseg=256, band=(0.04, 0.33),
-                   min_bands=3, cfg=WL):
-    """Orient a transect timestack seaward-first, find the waterline and rundown, and for each band width bw
-    return the band spectra and Tp estimates. Returns (info dict, {bw: dict}); info['status'] is 'ok' or a reason."""
-    It, flip = orient(It, cfg)
-    ri, c_sand = waterline(It, cfg)
-    rd = int(np.percentile(ri, rd_pct))
-    info = dict(flipped=flip, c_sand=c_sand, nx=It.shape[1], rundown=rd, runup=int(np.percentile(ri, 100 - rd_pct)),
-                status='ok', I=It, ri=ri)
-    if c_sand < cfg['c_min']:
-        info['status'] = 'low contrast'
-        return info, {}
+def transect_bands(It, bws, frac=0.25, extend=50, max_dist=300, smooth=9, s_min=2., fs=2., nperseg=256,
+                   band=(0.04, 0.33), ig=(0.004, 0.04), min_bands=3):
+    """Find the active zone of a seaward-first transect timestack from its incident-band variance profile, then
+    for each band width bw compute the spectra of bands stepping seaward from the variance peak, through the seaward
+    edge of the active zone, and `extend` px beyond it into unbroken waves (at most max_dist px from the peak).
+    Returns (info dict, {bw: dict}); info['status'] is 'ok' or why not."""
     G = gray(It)
+    m, s_inc, s_ig = activity(G, fs, band, ig, smooth)
+    ip, i_sea, i_land = zones(s_inc, frac)
+    info = dict(nx=G.shape[1], s_max=s_inc[ip], i_peak=ip, i_sea=i_sea, i_land=i_land, m=m, s_inc=s_inc, s_ig=s_ig,
+                I=It, status='ok')
+    if s_inc[ip] < s_min:
+        info['status'] = 'no activity'
+        return info, {}
     out = {}
     for bw in bws:
-        X, d = band_signals(G, rd, bw, gap, max_dist)
+        X, d = band_signals(G, ip + bw // 2, max(0, i_sea - extend, ip - max_dist), bw)
         if X.shape[1] < min_bands:
             continue
         f, Sn, C0, Cadj, Sx = band_spectra(X, fs, nperseg)
